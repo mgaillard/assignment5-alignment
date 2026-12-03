@@ -1,0 +1,72 @@
+"""
+
+"""
+import torch
+from transformers import PreTrainedTokenizer, PreTrainedModel
+
+def tokenize_prompt_and_output(
+    prompt_strs: list[str],
+    output_strs: list[str],
+    tokenizer: PreTrainedTokenizer,
+    ) -> dict[str, torch.Tensor]:
+    """
+    Tokenizes the given prompt and output strings separately using the provided tokenizer.
+    Prompts and outputs are tokenized separately, concatenated without inserting special tokens between them.
+
+    Example:
+        prompt_strs = ["Hello World", "This is a test."]
+        output_strs = ["Hello World", "This is a test."]
+        input_ids = [[3, 2, 4, 2, 3, 2, 4, 2, 0], [5, 6, 7, 8, 2, 5, 6, 7, 8]]
+        labels = [[2, 4, 2, 3, 2, 4, 2, 0, 0], [6, 7, 8, 2, 5, 6, 7, 8, 2]]
+        response_mask = [[0, 0, 0, 1, 1, 1, 1, 0, 0], [0, 0, 0, 0, 1, 1, 1, 1, 1]]
+
+    Args:
+        prompt_strs (list[str]): List of prompt strings.
+        output_strs (list[str]): List of output strings.
+        tokenizer (PreTrainedTokenizer): Tokenizer to use for tokenization.
+
+    Returns:
+        dict[str, torch.Tensor]: Dictionary containing 
+            "input_ids" (torch.Tensor):
+                The tokenized prompt and output strings, with the final token sliced off.
+                Shape is (batch_size, max(prompt_and_output_lens) - 1).
+
+            "labels" (torch.Tensor):
+                Shifted input ids, i.e., the input ids without the first token.
+                Shape is (batch_size, max(prompt_and_output_lens) - 1).
+
+            "response_mask" (torch.Tensor):
+                A mask aligned with labels, with value 1 where the corresponding label token is part of the response and 0 otherwise.
+                Shape is (batch_size, max(prompt_and_output_lens) - 1).
+    """
+    assert len(prompt_strs) == len(output_strs), "Prompt and output lists must have the same batch size."
+    assert tokenizer.pad_token_id is not None, "Tokenizer must have a pad token."
+
+    prompt_encodings = tokenizer(prompt_strs, add_special_tokens=False, padding=True, truncation=True, return_tensors="pt")
+    output_encodings = tokenizer(output_strs, add_special_tokens=False, padding=True, truncation=True, return_tensors="pt")
+
+    # Concatenate prompt and output encodings without inserting special tokens between them, also padding is concatenated.
+    input_ids = torch.cat([prompt_encodings["input_ids"], output_encodings["input_ids"]], dim=1)
+    attention_mask = torch.cat([prompt_encodings["attention_mask"], output_encodings["attention_mask"]], dim=1)
+    is_from_output = torch.cat([torch.zeros_like(prompt_encodings["attention_mask"]), output_encodings["attention_mask"]], dim=1)
+
+    # Sort tokens by attention mask to move padding to the end for each sequence in the batch.
+    order = attention_mask.argsort(dim=1, descending=True, stable=True)
+
+    mask = attention_mask.gather(1, order)  # 1s for valid tokens, 0s for right padding
+    ids = input_ids.gather(1, order).masked_fill(mask == 0, tokenizer.pad_token_id) # ensure padding uses pad_id
+    is_from_output = is_from_output.gather(1, order)  # Align the output mask with the sorted input ids
+
+    return {
+        "input_ids": ids[:, :-1], # Exclude the last token for input_ids to align with shifted labels
+        "labels": ids[:, 1:],
+        "response_mask": is_from_output[:, 1:],
+    }
+
+def get_response_log_probs(
+    model: PreTrainedModel,
+    input_ids: torch.Tensor,
+    labels: torch.Tensor,
+    return_token_entropy: bool = False,
+    ) -> dict[str, torch.Tensor]:
+    pass
