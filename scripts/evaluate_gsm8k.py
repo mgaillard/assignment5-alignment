@@ -6,23 +6,35 @@ Running:
 ```
 python scripts/evaluate_gsm8k.py \
     --input-path <path_to_gsm8k_dataset.jsonl> \
-    --model-name-or-path "OLMo-2-0425-1B" \
+    --model-name-or-path "allenai/OLMo-2-0425-1B" \
     --prompt-strategy QUESTION_ONLY \
+    --num-examples 32 \
     --output-path <path_to_write_output.jsonl>
 ```
+
+The output JSONL contains question, ground_truth, response, format_reward,
+answer_reward, and reward for each evaluated example. A progress bar tracks
+generation batches of at most 32 prompts, and the final log summary reports counts and percentages
+for positive (> 0) rewards.
+The ground truth is extracted from the text after the last #### in the
+dataset answer.
 """
 import argparse
 import json
 import logging
 import sys
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum
 
+from tqdm import tqdm
+
 from cs336_alignment.vllm_utils import VLLMServer
-from cs336_alignment.drgrpo_grader import question_only_reward_fn
+from cs336_alignment.drgrpo_grader import question_only_reward_fn, r1_zero_reward_fn
 
 logger = logging.getLogger(__name__)
+
+GENERATION_BATCH_SIZE = 32
 
 
 class PromptStrategy(Enum):
@@ -62,6 +74,13 @@ def read_prompts_from_gsm8k(input_path) -> list[GSM8KExample]:
     return prompts
 
 
+def extract_ground_truth(answer: str) -> str:
+    _, separator, ground_truth = answer.rpartition("####")
+    if not separator or not ground_truth.strip():
+        raise ValueError("GSM8K answer must contain a non-empty ground truth after ####")
+    return ground_truth.strip()
+
+
 def convert_gsm8k_example_to_prompt(example: GSM8KExample, prompt_strategy: PromptStrategy) -> str:
     if prompt_strategy == PromptStrategy.QUESTION_ONLY:
         # Just asking the question without providing any reasoning steps
@@ -94,7 +113,7 @@ def grade_answer_from_model(response, ground_truth, prompt_strategy: PromptStrat
     if prompt_strategy == PromptStrategy.QUESTION_ONLY:
         reward_output = question_only_reward_fn(response, ground_truth)
     elif prompt_strategy == PromptStrategy.R1_ZERO or prompt_strategy == PromptStrategy.R1_ZERO_THREE_SHOT:
-        reward_output = question_only_reward_fn(response, ground_truth)
+        reward_output = r1_zero_reward_fn(response, ground_truth)
     else:
         raise ValueError(f"Unknown prompt strategy: {prompt_strategy}")
     
@@ -105,11 +124,12 @@ def grade_answer_from_model(response, ground_truth, prompt_strategy: PromptStrat
     )
 
 
-def main(input_path, model_name_or_path, prompt_strategy: PromptStrategy, output_path):
+def main(input_path, model_name_or_path, prompt_strategy: PromptStrategy, output_path, num_examples: int = 5):
+    if num_examples <= 0:
+        raise ValueError("num_examples must be a positive integer")
     logger.info("Reading GSM8K dataset from %s", input_path)
     gsm8k_dataset = read_prompts_from_gsm8k(input_path)
-    # Take a subset of the dataset for evaluation
-    gsm8k_dataset = gsm8k_dataset[:5]  # Take the first 5 examples for evaluation
+    gsm8k_dataset = gsm8k_dataset[:num_examples]
 
     logger.info("Starting VLLM server...")
     server = VLLMServer(
@@ -118,24 +138,46 @@ def main(input_path, model_name_or_path, prompt_strategy: PromptStrategy, output
     server.start()
     logger.info("VLLM server started.")
 
-    sampling_params = create_sampling_parameters(prompt_strategy)
-    prompts = [convert_gsm8k_example_to_prompt(example, prompt_strategy) for example in gsm8k_dataset]
-    output = server.generate_completions(prompts=prompts, sampling_params=sampling_params)
+    total_examples = 0
+    good_rewards = {"reward": 0, "format_reward": 0, "answer_reward": 0}
+    try:
+        sampling_params = create_sampling_parameters(prompt_strategy)
+        prompts = [convert_gsm8k_example_to_prompt(example, prompt_strategy) for example in gsm8k_dataset]
+        output = []
+        for start in tqdm(
+            range(0, len(prompts), GENERATION_BATCH_SIZE),
+            desc="Generating completions",
+            unit="batch",
+        ):
+            output.extend(server.generate_completions(
+                prompts=prompts[start:start + GENERATION_BATCH_SIZE],
+                sampling_params=sampling_params,
+            ))
 
-    for example, completion in zip(gsm8k_dataset, output):
-        logger.info("Question: %s", example.question)
-        
-        # Grading the answer on format, and answer correctness
-        grade = grade_answer_from_model(completion.text, example.answer, prompt_strategy)
+        with open(output_path, "w", encoding="utf-8") as fout:
+            for example, completion in zip(gsm8k_dataset, output, strict=True):
+                ground_truth = extract_ground_truth(example.answer)
+                grade = grade_answer_from_model(completion.text, ground_truth, prompt_strategy)
+                rewards = asdict(grade)
+                fout.write(json.dumps({
+                    "question": example.question,
+                    "ground_truth": ground_truth,
+                    "response": completion.text,
+                    **rewards,
+                }) + "\n")
+                total_examples += 1
+                for name, value in rewards.items():
+                    good_rewards[name] += int(value > 0.0)
 
-        # Display info if the model answer is correct and warning if it is incorrect
-        if grade.reward > 0.0:
-            logger.info("Reward: %s, Format Reward: %s, Answer Reward: %s", grade.reward, grade.format_reward, grade.answer_reward)
-        else:
-            logger.warning("Reward: %s, Format Reward: %s, Answer Reward: %s", grade.reward, grade.format_reward, grade.answer_reward)
+    finally:
+        server.stop()
+        logger.info("VLLM server stopped.")
 
-    server.stop()
-    logger.info("VLLM server stopped.")
+    logger.info("Evaluation summary | Total examples: %d", total_examples)
+    for name, count in good_rewards.items():
+        percentage = 100.0 * count / total_examples if total_examples else 0.0
+        logger.info("Good %s: %d/%d (%.2f%%)", name, count, total_examples, percentage)
+    logger.info("Predictions written to %s", output_path)
 
 
 if __name__ == "__main__":
@@ -144,11 +186,39 @@ if __name__ == "__main__":
         level=logging.INFO,
     )
     parser = argparse.ArgumentParser()
-    # TODO
+    parser.add_argument(
+        "--input-path",
+        default="data/gsm8k/test.jsonl",
+        help="Path to the GSM8K dataset (JSONL format with question and answer keys)",
+    )
+    parser.add_argument(
+        "--model-name-or-path",
+        default="allenai/OLMo-2-0425-1B",
+        help="HF name or path of the model to use",
+    )
+    parser.add_argument(
+        "--prompt-strategy",
+        choices=[strategy.name for strategy in PromptStrategy],
+        default=PromptStrategy.R1_ZERO_THREE_SHOT.name,
+        help="Prompt strategy to use for evaluation",
+    )
+    parser.add_argument(
+        "--num-examples",
+        type=int,
+        default=32,
+        help="Evaluate only the first N examples (positive integer; default: 32)",
+    )
+    parser.add_argument(
+        "--output-path",
+        default="gsm8k_evaluation.jsonl",
+        help="Path to write JSONL predictions with ground truth and per-example rewards",
+    )
+    args = parser.parse_args()
 
     main(
-        input_path="data/gsm8k/test.jsonl",
-        model_name_or_path="allenai/OLMo-2-0425-1B",
-        prompt_strategy=PromptStrategy.R1_ZERO_THREE_SHOT,
-        output_path="<path_to_write_output.jsonl>"
+        input_path=args.input_path,
+        model_name_or_path=args.model_name_or_path,
+        prompt_strategy=PromptStrategy[args.prompt_strategy],
+        output_path=args.output_path,
+        num_examples=args.num_examples,
     )

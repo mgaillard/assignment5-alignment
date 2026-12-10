@@ -28,3 +28,30 @@ Initially, all tests should fail with `NotImplementedError`s.
 To connect your implementation to the tests, complete the
 functions in [./tests/adapters.py](./tests/adapters.py).
 
+## Evaluation results
+
+Evaluation of `OLMo-2-0425-1B` performance on GSM8K using three different prompt strategies.
+
+### Question only
+Evaluation summary | Total examples: 1319
+- Good reward: 9/1319 (0.68%)
+- Good format_reward: 637/1319 (48.29%)
+- Good answer_reward: 9/1319 (0.68%)
+
+**Note: this prompt tends to have answers that repeat "Please put your final answer within \\boxed{{}}" from the question.**
+
+### R1 zero
+Evaluation summary | Total examples: 1319
+- Good reward: 2/1319 (0.15%)
+- Good format_reward: 584/1319 (44.28%)
+- Good answer_reward: 2/1319 (0.15%)
+
+**Note: this prompt tends to write more than the answer in the tags, for example <answer> Jeff gets 25 dollars. </answer>.**
+
+### R1 zero with three examples
+Evaluation summary | Total examples: 1319
+- Good reward: 294/1319 (22.29%)
+- Good format_reward: 1249/1319 (94.69%)
+- Good answer_reward: 294/1319 (22.29%)
+
+**Note: by far, this looks like the best prompt startegy.**
