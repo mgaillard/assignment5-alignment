@@ -69,4 +69,24 @@ def get_response_log_probs(
     labels: torch.Tensor,
     return_token_entropy: bool = False,
     ) -> dict[str, torch.Tensor]:
-    pass
+    """
+    Compute the per-token conditional log-probabilities (given the previous tokens) from a causal language model, and optionally the entropy of the model's next-token distribution.
+
+    Args:
+        model (PreTrainedModel): HuggingFace model used for scoring (placed on the correct device and in inference mode if gradients should not be computed).
+        input_ids (torch.Tensor): shape (batch_size, sequence_length), concatenated prompt + response tokens.
+        labels (torch.Tensor): shape (batch_size, sequence_length), labels.
+        return_token_entropy (bool, optional): Whether to return the entropy of the next-token distribution. Defaults to False.
+
+    Returns:
+        dict[str, torch.Tensor]: Dictionary containing:
+            "log_probs" (torch.Tensor): shape (batch_size, sequence_length), the per-token log-probabilities.
+            "token_entropy" (torch.Tensor, optional): shape (batch_size, sequence_length), the entropy of the next-token distribution, if return_token_entropy is True.
+    """
+    logits = model(input_ids).logits
+    log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
+    result = {"log_probs": log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)}
+    if return_token_entropy:
+        token_entropy = -(log_probs * log_probs.exp()).sum(dim=-1)
+        result["token_entropy"] = token_entropy
+    return result
