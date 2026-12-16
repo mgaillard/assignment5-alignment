@@ -134,7 +134,7 @@ def main(input_path, model_name_or_path, prompt_strategy: PromptStrategy, output
     logger.info("Starting VLLM server...")
     server = VLLMServer(
         model_id=model_name_or_path,
-        gpu_memory_utilization=0.125
+        gpu_memory_utilization=0.5
     )
     server.start()
     logger.info("VLLM server started.")
