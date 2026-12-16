@@ -1,5 +1,10 @@
+from importlib.metadata import metadata
 from typing import Callable, Literal
 import torch
+from transformers import PreTrainedTokenizer, PreTrainedModel
+
+from cs336_alignment.model import tokenize_prompt_and_output, get_response_log_probs
+from tests.conftest import labels
 
 def compute_rollout_rewards(
     reward_fn: Callable[[str, str], dict[str, float]],
@@ -186,3 +191,139 @@ def aggregate_loss_across_microbatch(
         loss = sequence_loss.mean()
 
     return loss
+
+
+def grpo_train_step(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizer,
+    optimizer: torch.optim.Optimizer,
+    gradient_accumulation_steps: int,
+    max_grad_norm: float | None,
+    reward_fn: Callable[[str, str], dict[str, float]],
+    repeated_prompts: list[str],
+    rollout_responses: list[str],
+    repeated_ground_truths: list[str],
+    group_size: int,
+    # Reward normalization
+    baseline: Literal["mean", "none"] = "mean",
+    advantage_eps: float = 1e-6,
+    advantage_normalizer: Literal["std", "none", "mean"] = "std",
+    # Importance reweighting and clipping
+    importance_reweighting_method: Literal["none", "noclip", "grpo", "gspo"] = "none",
+    old_log_probs: torch.Tensor | None = None,
+    cliprange: float | None = None,
+    # Loss normalization
+    loss_normalization: Literal["sequence", "constant"] = "sequence",
+    normalization_constant: int | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
+    """
+    Execute forward-and-backward passes, with gradient_accumulation_steps microbatches.
+
+    Args:
+        model: PreTrainedModel
+            HuggingFace model to train.
+        tokenizer: PreTrainedTokenizer
+            Tokenizer to use for tokenization.
+        optimizer: Optimizer
+            Optimizer for the model.
+        gradient_accumulation_steps: int
+            Number of microbatches per optimizer step.
+        max_grad_norm: float | None
+            If not None, clip the gradient norm to this value before calling
+            optimizer.step().
+        reward_fn: Callable[[str, str], dict[str, float]]
+            Scores the rollout responses against the ground truths, producing
+            a dict with keys "reward", "format_reward", and "answer_reward".
+        repeated_prompts: list[str]
+            The prompts for the examples. The length of this list is
+            rollout_batch_size, because the prompt for each example is repeated
+            group_size times.
+        rollout_responses: list[str]
+            Rollouts from the policy. The length of this list is
+            rollout_batch_size = n_prompts_per_rollout_batch * group_size.
+        repeated_ground_truths: list[str]
+            The ground truths for the examples. The length of this list is
+            rollout_batch_size, because the ground truth for each example is
+            repeated group_size times.
+        group_size: int
+            Number of responses per question (group).
+        baseline: Literal["mean", "none"]
+            If mean, subtract the per-group mean reward; if none, do nothing.
+        advantage_eps: float
+            Small constant to avoid division by zero in normalization.
+        advantage_normalizer: Literal["std", "none", "mean"]
+            If std, divide by the per-group standard deviation; if none, do
+            nothing; if mean, divide by the per-group mean reward.
+        importance_reweighting_method: Literal["none", "noclip", "grpo", "gspo"]
+            "none": no importance reweighting; "noclip": apply importance
+            reweighting without clipping; "grpo": do PPO/GRPO-style token-level
+            reweighting and clipping; "gspo": do GSPO-style sequence-level
+            reweighting and clipping.
+        old_log_probs: torch.Tensor | None
+            Required unless importance_reweighting_method = "none"; shape
+            (batch_size, sequence_length).
+        cliprange: float | None = None
+            Clip parameter epsilon, required when importance_reweighting_method
+            is "grpo" or "gspo".
+        loss_normalization: Literal["sequence", "constant"] = "sequence"
+            "sequence": average loss over each sequence, then average over
+            sequences; "constant": normalize total loss by a constant (fixed
+            for all of training).
+        normalization_constant: int | None = None
+            The constant to divide total loss by; required if
+            loss_normalization = "constant".
+
+    Returns:
+        tuple[torch.Tensor, dict[str, torch.Tensor]].
+            loss
+                scalar tensor. The batch loss, adjusted for gradient
+                accumulation. We return this so we can log it.
+            metadata
+                Dict with metadata from the underlying loss call, gradient norm
+                before clipping, and any other statistics you might want to log.
+    """
+    if baseline not in ["mean", "none"]:
+        raise NotImplementedError("Only 'mean' and 'none' baselines are supported")
+    if advantage_normalizer not in ["std", "none"]:
+        raise NotImplementedError("Only 'std' and 'none' advantage normalizers are supported")
+    if importance_reweighting_method not in ["none"]:
+        raise NotImplementedError("Only 'none' importance reweighting method is supported")
+    if loss_normalization not in ["sequence"]:
+        raise NotImplementedError("Only 'sequence' loss normalizations is supported")
+
+    # Forward pass
+    tokenizer_response = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
+    inputs_ids = tokenizer_response["input_ids"]
+    labels = tokenizer_response["labels"]
+    response_mask = tokenizer_response["response_mask"]
+    response_log_probs = get_response_log_probs(model, inputs_ids, labels)['log_probs']
+
+    # Compute the loss based on the rewards
+    rewards, rewards_metadata = compute_rollout_rewards(reward_fn, rollout_responses, repeated_ground_truths)
+    advantages, advantages_metadata = compute_group_normalized_rewards(rewards, group_size, baseline, advantage_eps, advantage_normalizer)
+    per_token_policy_gradient_loss, policy_gradient_metadata = compute_policy_gradient_loss(advantages.unsqueeze(1), response_log_probs, importance_reweighting_method)
+    loss = aggregate_loss_across_microbatch(per_token_policy_gradient_loss, response_mask, loss_normalization, normalization_constant)
+
+    # Backward pass.
+    loss.backward()
+
+    optimizer.step()
+    optimizer.zero_grad()
+
+    metadata = {}
+
+    return loss, metadata
+
+    # microbatch_size = len(inputs) // gradient_accumulation_steps
+    # for i in range(0, len(inputs), microbatch_size):
+    #     inputs_microbatch = inputs[i:i+microbatch_size]
+    #     labels_microbatch = labels[i:i+microbatch_size]
+    #     # Forward pass.
+    #     logits = model(inputs_microbatch)
+    #     loss = loss_fn(logits, labels_microbatch) * (len(inputs_microbatch) / len(inputs))
+    #     # Backward pass.
+    #     loss.backward()
+    # # Update weights once across entire batch.
+    # optimizer.step()
+    # # Zero gradients once across entire batch.
+    # optimizer.zero_grad()
