@@ -1,10 +1,11 @@
-from importlib.metadata import metadata
+import logging
 from typing import Callable, Literal
-import torch
+
 from transformers import PreTrainedTokenizer, PreTrainedModel
+import torch
 
 from cs336_alignment.model import tokenize_prompt_and_output, get_response_log_probs
-from tests.conftest import labels
+
 
 def compute_rollout_rewards(
     reward_fn: Callable[[str, str], dict[str, float]],
@@ -143,6 +144,9 @@ def compute_policy_gradient_loss(
     """
     if importance_reweighting_method not in ["none"]:
         raise NotImplementedError(f"Importance reweighting method '{importance_reweighting_method}' is not implemented. Only 'none' is currently supported.")
+
+    if raw_rewards_or_advantages.ndim == 1:
+        raw_rewards_or_advantages = raw_rewards_or_advantages.unsqueeze(1)
 
     per_token_policy_gradient_loss = -raw_rewards_or_advantages * policy_log_probs
     
@@ -291,39 +295,52 @@ def grpo_train_step(
     if loss_normalization not in ["sequence"]:
         raise NotImplementedError("Only 'sequence' loss normalizations is supported")
 
-    # Forward pass
-    tokenizer_response = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
-    inputs_ids = tokenizer_response["input_ids"]
-    labels = tokenizer_response["labels"]
-    response_mask = tokenizer_response["response_mask"]
-    response_log_probs = get_response_log_probs(model, inputs_ids, labels)['log_probs']
+    total_loss = torch.zeros((), device=model.device)
 
-    # Compute the loss based on the rewards
-    rewards, rewards_metadata = compute_rollout_rewards(reward_fn, rollout_responses, repeated_ground_truths)
-    advantages, advantages_metadata = compute_group_normalized_rewards(rewards, group_size, baseline, advantage_eps, advantage_normalizer)
-    per_token_policy_gradient_loss, policy_gradient_metadata = compute_policy_gradient_loss(advantages.unsqueeze(1), response_log_probs, importance_reweighting_method)
-    loss = aggregate_loss_across_microbatch(per_token_policy_gradient_loss, response_mask, loss_normalization, normalization_constant)
-
-    # Backward pass.
-    loss.backward()
-
-    optimizer.step()
-    optimizer.zero_grad()
-
+    # Will contain metadata
     metadata = {}
 
-    return loss, metadata
+    # Compute batch size, and micro batch size for gradient accumulation
+    batch_size = len(repeated_prompts)
+    micro_batch_size = batch_size // gradient_accumulation_steps
+    num_batches = batch_size // micro_batch_size
 
-    # microbatch_size = len(inputs) // gradient_accumulation_steps
-    # for i in range(0, len(inputs), microbatch_size):
-    #     inputs_microbatch = inputs[i:i+microbatch_size]
-    #     labels_microbatch = labels[i:i+microbatch_size]
-    #     # Forward pass.
-    #     logits = model(inputs_microbatch)
-    #     loss = loss_fn(logits, labels_microbatch) * (len(inputs_microbatch) / len(inputs))
-    #     # Backward pass.
-    #     loss.backward()
-    # # Update weights once across entire batch.
-    # optimizer.step()
-    # # Zero gradients once across entire batch.
-    # optimizer.zero_grad()
+    for i in range(0, batch_size, micro_batch_size):
+        repeated_prompts_microbatch = repeated_prompts[i:i+micro_batch_size]
+        rollout_responses_microbatch = rollout_responses[i:i+micro_batch_size]
+        repeated_ground_truths_microbatch = repeated_ground_truths[i:i+micro_batch_size]
+
+        # Forward pass.
+        tokenizer_response = tokenize_prompt_and_output(repeated_prompts_microbatch, rollout_responses_microbatch, tokenizer)
+        inputs_ids = tokenizer_response["input_ids"]
+        labels = tokenizer_response["labels"]
+        response_mask = tokenizer_response["response_mask"]
+        response_log_probs = get_response_log_probs(model, inputs_ids, labels)['log_probs']
+
+        # Compute the loss based on the rewards
+        rewards, rewards_metadata = compute_rollout_rewards(reward_fn, rollout_responses_microbatch, repeated_ground_truths_microbatch)
+        advantages, advantages_metadata = compute_group_normalized_rewards(rewards, group_size, baseline, advantage_eps, advantage_normalizer)
+        per_token_policy_gradient_loss, policy_gradient_metadata = compute_policy_gradient_loss(advantages, response_log_probs, importance_reweighting_method)
+        loss = aggregate_loss_across_microbatch(per_token_policy_gradient_loss, response_mask, loss_normalization, normalization_constant)
+
+        # Averaging the micro-batch losses makes the accumulated gradient that of the full batch
+        loss = loss / num_batches
+        total_loss += loss.detach()
+
+        # Backward pass.
+        loss.backward()
+
+    # Clip gradients
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+
+    if grad_norm > max_grad_norm:
+        logging.warning(
+            f"Gradient norm {grad_norm:.2f} exceeds max_grad_norm {max_grad_norm}. Clipping applied."
+        )
+
+    # Update weights once across entire batch.
+    optimizer.step()
+    # Zero gradients once across entire batch.
+    optimizer.zero_grad()
+
+    return total_loss, metadata
