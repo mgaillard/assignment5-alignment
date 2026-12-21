@@ -5,6 +5,7 @@ def tokenize_prompt_and_output(
     prompt_strs: list[str],
     output_strs: list[str],
     tokenizer: PreTrainedTokenizer,
+    pad_to_multiple_of: int | None = None,
     ) -> dict[str, torch.Tensor]:
     """
     Tokenizes the given prompt and output strings separately using the provided tokenizer.
@@ -21,6 +22,9 @@ def tokenize_prompt_and_output(
         prompt_strs (list[str]): List of prompt strings.
         output_strs (list[str]): List of output strings.
         tokenizer (PreTrainedTokenizer): Tokenizer to use for tokenization.
+        pad_to_multiple_of (int | None): If set, right-pad so that the sequence length of the returned tensors
+            is a multiple of this value. Padding is masked out of response_mask. Limiting the number of distinct
+            shapes avoids unbounded memory growth on MPS, which caches compiled graphs per tensor shape.
 
     Returns:
         dict[str, torch.Tensor]: Dictionary containing 
@@ -54,6 +58,12 @@ def tokenize_prompt_and_output(
     ids = input_ids.gather(1, order).masked_fill(mask == 0, tokenizer.pad_token_id) # ensure padding uses pad_id
     is_from_output = is_from_output.gather(1, order)  # Align the output mask with the sorted input ids
 
+    if pad_to_multiple_of is not None and pad_to_multiple_of > 1:
+        # Returned tensors have length ids.shape[1] - 1 (shifted inputs/labels).
+        extra = -(ids.shape[1] - 1) % pad_to_multiple_of
+        ids = torch.nn.functional.pad(ids, (0, extra), value=tokenizer.pad_token_id)
+        is_from_output = torch.nn.functional.pad(is_from_output, (0, extra), value=0)
+
     return {
         "input_ids": ids[:, :-1], # Exclude the last token for input_ids to align with shifted labels
         "labels": ids[:, 1:],
@@ -84,6 +94,8 @@ def get_response_log_probs(
     log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
     result = {"log_probs": log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)}
     if return_token_entropy:
-        token_entropy = -(log_probs * log_probs.exp()).sum(dim=-1)
+        # Entropy is only used for logging, keep it out of the autograd graph to save memory.
+        with torch.no_grad():
+            token_entropy = -(log_probs * log_probs.exp()).sum(dim=-1)
         result["token_entropy"] = token_entropy
     return result

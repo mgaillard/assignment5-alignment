@@ -219,6 +219,8 @@ def grpo_train_step(
     # Loss normalization
     loss_normalization: Literal["sequence", "constant"] = "sequence",
     normalization_constant: int | None = None,
+    # Memory
+    pad_to_multiple_of: int | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
     """
     Execute forward-and-backward passes, with gradient_accumulation_steps microbatches.
@@ -276,6 +278,10 @@ def grpo_train_step(
         normalization_constant: int | None = None
             The constant to divide total loss by; required if
             loss_normalization = "constant".
+        pad_to_multiple_of: int | None = None
+            If set, right-pad each micro-batch so its sequence length is a
+            multiple of this value (masked out, does not change the loss).
+            Bounds the number of distinct shapes, which keeps MPS memory bounded.
 
     Returns:
         tuple[torch.Tensor, dict[str, torch.Tensor]].
@@ -295,10 +301,15 @@ def grpo_train_step(
     if loss_normalization not in ["sequence"]:
         raise NotImplementedError("Only 'sequence' loss normalizations is supported")
 
-    total_loss = torch.zeros((), device=model.device)
+    device = model.device
+    total_loss = torch.zeros((), device=device)
 
-    # Will contain metadata
-    metadata = {}
+    # Statistics accumulated over micro-batches, then averaged (micro-batches all have the same size).
+    accumulated_metadata: dict[str, float] = {}
+
+    def accumulate(stats: dict[str, float]) -> None:
+        for key, value in stats.items():
+            accumulated_metadata[key] = accumulated_metadata.get(key, 0.0) + float(value)
 
     # Compute batch size, and micro batch size for gradient accumulation
     batch_size = len(repeated_prompts)
@@ -311,15 +322,19 @@ def grpo_train_step(
         repeated_ground_truths_microbatch = repeated_ground_truths[i:i+micro_batch_size]
 
         # Forward pass.
-        tokenizer_response = tokenize_prompt_and_output(repeated_prompts_microbatch, rollout_responses_microbatch, tokenizer)
-        inputs_ids = tokenizer_response["input_ids"]
-        labels = tokenizer_response["labels"]
-        response_mask = tokenizer_response["response_mask"]
-        response_log_probs = get_response_log_probs(model, inputs_ids, labels)['log_probs']
+        tokenizer_response = tokenize_prompt_and_output(
+            repeated_prompts_microbatch, rollout_responses_microbatch, tokenizer, pad_to_multiple_of=pad_to_multiple_of
+        )
+        inputs_ids = tokenizer_response["input_ids"].to(device)
+        labels = tokenizer_response["labels"].to(device)
+        response_mask = tokenizer_response["response_mask"].to(device)
+        response_outputs = get_response_log_probs(model, inputs_ids, labels, return_token_entropy=True)
+        response_log_probs = response_outputs['log_probs']
 
         # Compute the loss based on the rewards
         rewards, rewards_metadata = compute_rollout_rewards(reward_fn, rollout_responses_microbatch, repeated_ground_truths_microbatch)
         advantages, advantages_metadata = compute_group_normalized_rewards(rewards, group_size, baseline, advantage_eps, advantage_normalizer)
+        advantages = advantages.to(device)
         per_token_policy_gradient_loss, policy_gradient_metadata = compute_policy_gradient_loss(advantages, response_log_probs, importance_reweighting_method)
         loss = aggregate_loss_across_microbatch(per_token_policy_gradient_loss, response_mask, loss_normalization, normalization_constant)
 
@@ -330,13 +345,30 @@ def grpo_train_step(
         # Backward pass.
         loss.backward()
 
-    # Clip gradients
-    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        # Mean entropy of the next-token distribution over response tokens.
+        token_entropy = (response_outputs["token_entropy"] * response_mask).sum() / response_mask.sum().clamp(min=1)
+        accumulate(rewards_metadata)
+        accumulate(advantages_metadata)
+        accumulate({key: value.mean().item() for key, value in policy_gradient_metadata.items()})
+        accumulate({"token_entropy": token_entropy.item()})
 
-    if grad_norm > max_grad_norm:
-        logging.warning(
+    metadata: dict[str, torch.Tensor | float] = {
+        key: value / num_batches for key, value in accumulated_metadata.items()
+    }
+
+    # Clip gradients (an infinite max norm only computes the norm)
+    grad_norm = torch.nn.utils.clip_grad_norm_(
+        model.parameters(), max_grad_norm if max_grad_norm is not None else float("inf")
+    )
+    grad_clipped = max_grad_norm is not None and grad_norm.item() > max_grad_norm
+
+    if grad_clipped:
+        logging.debug(
             f"Gradient norm {grad_norm:.2f} exceeds max_grad_norm {max_grad_norm}. Clipping applied."
         )
+
+    metadata["grad_norm"] = grad_norm.item()
+    metadata["grad_clipped"] = float(grad_clipped)
 
     # Update weights once across entire batch.
     optimizer.step()

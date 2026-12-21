@@ -28,7 +28,7 @@ Initially, all tests should fail with `NotImplementedError`s.
 To connect your implementation to the tests, complete the
 functions in [./tests/adapters.py](./tests/adapters.py).
 
-## Evaluation results
+## Evaluation results for vanilla `OLMo-2-0425-1B`
 
 Evaluation of `OLMo-2-0425-1B` performance on GSM8K using three different prompt strategies.
 
@@ -54,4 +54,27 @@ Evaluation summary | Total examples: 1319
 - Good format_reward: 1249/1319 (94.69%)
 - Good answer_reward: 294/1319 (22.29%)
 
-**Note: by far, this looks like the best prompt startegy.**
+**Note: by far, this looks like the best prompt strategy.**
+
+## Running GRPO on `OLMo-2-0425-1B`
+
+To improve `OLMo-2-0425-1B` on GSM8K (Grade School Math 8K) with GRPO, run the following command:
+
+```bash
+# On a Mac laptop
+uv run python scripts/grpo.py --policy-device mps --prompt-strategy R1_ZERO_THREE_SHOT
+
+# On a CUDA device with 2 GPUs
+uv run python scripts/grpo.py --prompt-strategy R1_ZERO_THREE_SHOT
+```
+
+Note that we use the `R1_ZERO_THREE_SHOT` prompt strategy because it's easier to improve a policy that already works some of the time. In comparison, a prompting strategy like `R1_ZERO` would be more difficult to improve with reinforcement learning because at the beginning it's only right 0.15% of the time; there is almost nothing to reinforce.
+
+## Evaluation results for `OLMo-2-0425-1B` after GRPO
+
+### R1 zero with three examples (after 50 training steps)
+
+Evaluation summary | Total examples: 1319
+- Good reward: 610/1319 (46.25%)
+- Good format_reward: 1234/1319 (93.56%)
+- Good answer_reward: 610/1319 (46.25%)
