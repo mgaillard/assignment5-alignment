@@ -53,6 +53,7 @@ def compute_group_normalized_rewards(
     baseline: Literal["mean", "none"] = "mean",
     advantage_eps: float = 1e-6,
     advantage_normalizer: Literal["std", "none", "mean"] = "std",
+    device: torch.device | str | None = None,
     ):
     """
     Compute advantages by applying the requested baseline and normalization within each group.
@@ -63,6 +64,7 @@ def compute_group_normalized_rewards(
         baseline (Literal["mean", "none"]): For this problem, support mean, which subtracts the per-group mean reward. Later, none will mean no baseline subtraction.
         advantage_eps (float): Small constant to avoid division by zero in normalization.
         advantage_normalizer (Literal["std", "none", "mean"]): For this problem, support std, which divides by the per-group standard deviation. Later, none will mean no normalization and mean will mean divide by the per-group mean reward.
+        device (torch.device | str | None): Device of the returned advantages, e.g. the policy's device so they can be combined with its log-probs. Defaults to the device of raw_rewards.
 
     Returns:
         tuple[torch.Tensor, dict[str, float]]: A tuple containing:
@@ -96,6 +98,9 @@ def compute_group_normalized_rewards(
         "mean_advantage": advantages.mean().item(),
         "std_advantage": advantages.std().item(),
     }
+
+    if device is not None:
+        advantages = advantages.to(device)
 
     return advantages, metadata
     
@@ -333,8 +338,7 @@ def grpo_train_step(
 
         # Compute the loss based on the rewards
         rewards, rewards_metadata = compute_rollout_rewards(reward_fn, rollout_responses_microbatch, repeated_ground_truths_microbatch)
-        advantages, advantages_metadata = compute_group_normalized_rewards(rewards, group_size, baseline, advantage_eps, advantage_normalizer)
-        advantages = advantages.to(device)
+        advantages, advantages_metadata = compute_group_normalized_rewards(rewards, group_size, baseline, advantage_eps, advantage_normalizer, device=device)
         per_token_policy_gradient_loss, policy_gradient_metadata = compute_policy_gradient_loss(advantages, response_log_probs, importance_reweighting_method)
         loss = aggregate_loss_across_microbatch(per_token_policy_gradient_loss, response_mask, loss_normalization, normalization_constant)
 
