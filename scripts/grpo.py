@@ -497,7 +497,8 @@ def main(args: argparse.Namespace) -> None:
     if args.pad_to_multiple_of is None:
         args.pad_to_multiple_of = 64 if torch.device(policy_device).type == "mps" else 1
 
-    output_dir = Path(args.output_dir or f"runs/grpo_{datetime.now():%Y%m%d_%H%M%S}")
+    # The timestamp keeps runs sharing a name from mixing their event files in TensorBoard.
+    output_dir = Path(args.output_dir or f"runs/{args.run_name}_{datetime.now():%Y%m%d_%H%M%S}")
     output_dir.mkdir(parents=True, exist_ok=True)
     config = {
         **{key: (value.name if isinstance(value, PromptStrategy) else value) for key, value in vars(args).items()},
@@ -699,7 +700,12 @@ def make_parser() -> argparse.ArgumentParser:
     data.add_argument("--prompt-strategy", choices=[strategy.name for strategy in PromptStrategy], default=PromptStrategy.R1_ZERO.name)
     data.add_argument("--n-train-examples", type=int, default=6400, help="Size of the (seeded) random training subset")
     data.add_argument("--n-val-examples", type=int, default=1024, help="Evaluate on the first N test examples")
-    data.add_argument("--output-dir", default=None, help="Output directory (default: runs/grpo_<timestamp>)")
+    output = data.add_mutually_exclusive_group()
+    output.add_argument("--run-name", default="grpo",
+                        help="Meaningful run name, e.g. lr1e-5_group8. Outputs go to runs/<run-name>_<timestamp>, "
+                             "which TensorBoard shows as the run name")
+    output.add_argument("--output-dir", default=None,
+                        help="Explicit output directory, instead of --run-name (default: runs/<run-name>_<timestamp>)")
     data.add_argument("--seed", type=int, default=42, help="Seed for data selection, batches and sampling")
 
     training = parser.add_argument_group("training")

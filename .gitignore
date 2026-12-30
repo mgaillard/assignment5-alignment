@@ -166,3 +166,5 @@ cython_debug/
 #.idea/
 
 *.DS_Store
+# Training runs (tensorboard logs, rollouts, checkpoints)
+runs/
